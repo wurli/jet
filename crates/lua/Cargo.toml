@@ -2,6 +2,7 @@
 name = "jet_lua"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 repository = "https://github.com/wurli/jet"
 
 [lib]

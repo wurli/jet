@@ -996,13 +996,33 @@ fn typing_after_foreign_output_does_not_clear_screen() {
     // of a wrong repaint. The screen-text snapshot captures the final
     // observable state a user would see. All three must be stable for the
     // bug to stay fixed.
+    //
+    // Line endings are normalised first: jet writes explicit `\r\n` for
+    // foreign output, and the pty turns that into `\r\r\n` if reedline has
+    // already released raw mode (ONLCR) or leaves it as `\r\n` if not. Which
+    // happens is a benign timing race with no visible effect, so don't let
+    // it decide whether the test passes.
+    //
+    // Likewise the cursor-position queries (`CSI 6 n`) and bracketed-paste
+    // toggles (`CSI ? 2004 h/l`) reedline emits around `ExternalBreak` land
+    // at different points relative to the foreign header depending on load.
+    // They draw nothing, so strip them; what we care about is whether any
+    // clear / cursor-home sequence shows up.
+    let normalize = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .replace("\r\r\n", "\n")
+            .replace("\r\n", "\n")
+            .replace("\x1b[6n", "")
+            .replace("\x1b[?2004h", "")
+            .replace("\x1b[?2004l", "")
+    };
     insta::assert_snapshot!(
         "typing_after_foreign_output_does_not_clear_screen__raw_pre_type",
-        String::from_utf8_lossy(&pre_type_bytes)
+        normalize(&pre_type_bytes)
     );
     insta::assert_snapshot!(
         "typing_after_foreign_output_does_not_clear_screen__raw_type_response",
-        String::from_utf8_lossy(&type_response)
+        normalize(&type_response)
     );
     insta::assert_snapshot!(
         "typing_after_foreign_output_does_not_clear_screen",
@@ -1175,6 +1195,58 @@ fn quit_does_not_leave_trailing_prompt() {
     assert!(
         !screen.contains("Kernel exited"),
         "in-band quit() should not surface 'Kernel exited'; screen:\n{screen}"
+    );
+    h.shutdown();
+}
+
+/// Regression test for wurli/jet#14: a bracketed paste taller than the
+/// screen must not lose its top rows. They should scroll into the
+/// terminal's scrollback rather than being overwritten/cleared.
+#[test]
+fn large_bracketed_paste_keeps_all_lines_in_scrollback() {
+    let Some(kernel_json) = python_kernelspec_or_skip() else {
+        return;
+    };
+    let xdg = scratch_xdg_dir();
+    let conn = temp_conn_file("big-paste");
+    let conn_str = conn.to_string_lossy().to_string();
+
+    let mut h = start_jet(&kernel_json, &xdg, &conn_str, &[]).expect("spawn");
+    // 24-row terminal; 40 lines is well past the screen height.
+    let n = 40;
+    let mut paste = String::from("\x1b[200~");
+    for i in 1..=n {
+        paste.push_str(&format!("line-{i:03}"));
+        if i < n {
+            paste.push('\n');
+        }
+    }
+    paste.push_str("\x1b[201~");
+    h.send(paste.as_bytes()).unwrap();
+    h.expect_screen(&format!("line-{n:03}"), Duration::from_secs(10));
+    h.settle(Duration::from_millis(500), Duration::from_secs(3));
+
+    // vt100 can only scroll back one screen height at a time, so read the
+    // live screen plus the screenful directly above it. 40 lines in a
+    // 24-row terminal puts all of the paste within that window.
+    let mut all = String::new();
+    {
+        let mut parser = h.parser.lock().unwrap();
+        let rows = parser.screen().size().0 as usize;
+        for offset in [0, rows] {
+            parser.set_scrollback(offset);
+            all.push_str(&parser.screen().contents());
+            all.push('\n');
+        }
+        parser.set_scrollback(0);
+    }
+    let missing: Vec<String> = (1..=n)
+        .map(|i| format!("line-{i:03}"))
+        .filter(|l| !all.contains(l))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "lines lost from scrollback after large paste: {missing:?}"
     );
     h.shutdown();
 }
