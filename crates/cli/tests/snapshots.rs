@@ -996,13 +996,33 @@ fn typing_after_foreign_output_does_not_clear_screen() {
     // of a wrong repaint. The screen-text snapshot captures the final
     // observable state a user would see. All three must be stable for the
     // bug to stay fixed.
+    //
+    // Line endings are normalised first: jet writes explicit `\r\n` for
+    // foreign output, and the pty turns that into `\r\r\n` if reedline has
+    // already released raw mode (ONLCR) or leaves it as `\r\n` if not. Which
+    // happens is a benign timing race with no visible effect, so don't let
+    // it decide whether the test passes.
+    //
+    // Likewise the cursor-position queries (`CSI 6 n`) and bracketed-paste
+    // toggles (`CSI ? 2004 h/l`) reedline emits around `ExternalBreak` land
+    // at different points relative to the foreign header depending on load.
+    // They draw nothing, so strip them; what we care about is whether any
+    // clear / cursor-home sequence shows up.
+    let normalize = |b: &[u8]| {
+        String::from_utf8_lossy(b)
+            .replace("\r\r\n", "\n")
+            .replace("\r\n", "\n")
+            .replace("\x1b[6n", "")
+            .replace("\x1b[?2004h", "")
+            .replace("\x1b[?2004l", "")
+    };
     insta::assert_snapshot!(
         "typing_after_foreign_output_does_not_clear_screen__raw_pre_type",
-        String::from_utf8_lossy(&pre_type_bytes)
+        normalize(&pre_type_bytes)
     );
     insta::assert_snapshot!(
         "typing_after_foreign_output_does_not_clear_screen__raw_type_response",
-        String::from_utf8_lossy(&type_response)
+        normalize(&type_response)
     );
     insta::assert_snapshot!(
         "typing_after_foreign_output_does_not_clear_screen",
