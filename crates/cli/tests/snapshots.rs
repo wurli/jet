@@ -1178,3 +1178,55 @@ fn quit_does_not_leave_trailing_prompt() {
     );
     h.shutdown();
 }
+
+/// Regression test for wurli/jet#14: a bracketed paste taller than the
+/// screen must not lose its top rows. They should scroll into the
+/// terminal's scrollback rather than being overwritten/cleared.
+#[test]
+fn large_bracketed_paste_keeps_all_lines_in_scrollback() {
+    let Some(kernel_json) = python_kernelspec_or_skip() else {
+        return;
+    };
+    let xdg = scratch_xdg_dir();
+    let conn = temp_conn_file("big-paste");
+    let conn_str = conn.to_string_lossy().to_string();
+
+    let mut h = start_jet(&kernel_json, &xdg, &conn_str, &[]).expect("spawn");
+    // 24-row terminal; 40 lines is well past the screen height.
+    let n = 40;
+    let mut paste = String::from("\x1b[200~");
+    for i in 1..=n {
+        paste.push_str(&format!("line-{i:03}"));
+        if i < n {
+            paste.push('\n');
+        }
+    }
+    paste.push_str("\x1b[201~");
+    h.send(paste.as_bytes()).unwrap();
+    h.expect_screen(&format!("line-{n:03}"), Duration::from_secs(10));
+    h.settle(Duration::from_millis(500), Duration::from_secs(3));
+
+    // vt100 can only scroll back one screen height at a time, so read the
+    // live screen plus the screenful directly above it. 40 lines in a
+    // 24-row terminal puts all of the paste within that window.
+    let mut all = String::new();
+    {
+        let mut parser = h.parser.lock().unwrap();
+        let rows = parser.screen().size().0 as usize;
+        for offset in [0, rows] {
+            parser.set_scrollback(offset);
+            all.push_str(&parser.screen().contents());
+            all.push('\n');
+        }
+        parser.set_scrollback(0);
+    }
+    let missing: Vec<String> = (1..=n)
+        .map(|i| format!("line-{i:03}"))
+        .filter(|l| !all.contains(l))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "lines lost from scrollback after large paste: {missing:?}"
+    );
+    h.shutdown();
+}

@@ -23,7 +23,7 @@ mlua = { version = "0.11", features = ["luajit", "macros", "module", "serde"] }
 once_cell = "1"
 portable-pty = "0.8"
 rand = "0.8"
-reedline = { version = "0.48", features = ["external_printer"] }
+reedline = { git = "https://github.com/nushell/reedline", features = ["external_printer"] }
 ropey = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

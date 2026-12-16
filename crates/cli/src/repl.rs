@@ -161,7 +161,7 @@ impl LineSource {
         match self {
             LineSource::Tty(rl) => match rl.read_line(prompt) {
                 Ok(Signal::Success(l)) => LineRead::Line(l),
-                Ok(Signal::CtrlC) => LineRead::Interrupted,
+                Ok(Signal::CtrlC(_)) => LineRead::Interrupted,
                 Ok(Signal::CtrlD) => LineRead::Eof,
                 Ok(Signal::HostCommand(c)) => LineRead::HostCommand(c),
                 Ok(Signal::ExternalBreak(buf)) => LineRead::ExternalBreak(buf),
@@ -265,6 +265,9 @@ fn build_editor(
         .with_menu(ReedlineMenu::EngineCompleter(completion_menu))
         .with_edit_mode(edit_mode)
         .with_external_printer(printer)
+        // The default streaming painter drops the top of a paste taller than
+        // the screen (clearing it from scrollback); the frame painter keeps it.
+        .with_frame_painter(true)
         // When a foreign session goes Busy, the renderer flips this flag.
         // reedline returns Signal::ExternalBreak from read_line with the
         // user's in-progress buffer, so the REPL loop can write foreign
@@ -523,7 +526,7 @@ pub async fn drive_repl(
     let mut rl = Some(if std::io::stdin().is_terminal() {
         LineSource::Tty(build_editor(
             JetCompleter::new(lsp_backend.clone(), tokio::runtime::Handle::current()),
-            external_printer.clone(),
+            external_printer,
             busy_state.break_signal.clone(),
         ))
     } else {

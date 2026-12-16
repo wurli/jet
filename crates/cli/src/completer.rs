@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use jet_core::lsp::LspBackend;
-use reedline::{Completer, Span, Suggestion};
+use reedline::{Completer, CompletionResult, Span, Suggestion};
 
 pub struct JetCompleter {
     backend: Arc<LspBackend>,
@@ -25,7 +25,7 @@ impl JetCompleter {
 }
 
 impl Completer for JetCompleter {
-    fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
+    fn complete(&mut self, line: &str, pos: usize) -> CompletionResult {
         let backend = self.backend.clone();
         let line = line.to_string();
         // We're on the blocking thread pool (spawn_blocking in repl.rs);
@@ -34,7 +34,7 @@ impl Completer for JetCompleter {
             .rt
             .block_on(async move { backend.complete_line(&line, pos).await });
 
-        matches
+        let suggestions: Vec<Suggestion> = matches
             .into_iter()
             .map(|m| Suggestion {
                 value: m.value,
@@ -46,6 +46,7 @@ impl Completer for JetCompleter {
                 display_override: None,
                 match_indices: None,
             })
-            .collect()
+            .collect();
+        CompletionResult::fresh(suggestions)
     }
 }
