@@ -209,8 +209,9 @@ pub fn from_message(channel: Channel, msg: &JupyterMessage) -> Event {
             let has_ename = !ename.is_empty();
             let has_evalue = !evalue.is_empty();
 
-            // IPython sends all 3, but ename and evalue are already in the traceback, so don't duplicate them.
-            if has_traceback && has_ename && has_evalue {
+            // IPython always sends these, but ename and evalue are already in the traceback, so
+            // don't duplicate them. Note: sometimes evalue is omitted, e.g. `assert False`.
+            if has_traceback && has_ename {
                 error.push_str(traceback);
             } else if has_traceback && has_evalue {
                 // Ark with `--session-mode notebook` sends traceback and evalue, but the evalue is

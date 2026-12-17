@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.2
+
+CLI:
+* Fix: Some error messages which were previously dropped are now preserved,
+  e.g. `assert False` in ipython.
+
+## 0.1.1
+
+CLI:
+* Fix: the terminal no longer drops lines when pasting large amounts of text
+  (more rows than the screen can show) into the REPL
+
 ## 0.1.0
 
 * Jet now correctly resolves [the
