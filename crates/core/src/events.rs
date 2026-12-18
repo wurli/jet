@@ -13,7 +13,8 @@
 //! field (which is `None` for ZMQ transports).
 
 use jupyter_protocol::{
-    ExecutionState, IsCompleteReplyStatus, JupyterMessage, JupyterMessageContent, MediaType, Stdio,
+    ExecutionState, IsCompleteReplyStatus, JupyterMessage, JupyterMessageContent, MediaType,
+    ReplyStatus, Stdio,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -83,6 +84,9 @@ pub enum EventData {
     /// warns that the two arrive over different sockets and may reorder.
     ExecuteReply {
         parent_id: Option<String>,
+        status: ReplyStatus,
+        /// `ename` of the kernel-reported error, when `status` is `Error`.
+        ename: Option<String>,
     },
     /// The kernel has gone away. Emitted by the reader task when its socket
     /// returns an error or the child process exits — not from a wire frame.
@@ -251,9 +255,11 @@ pub fn from_message(channel: Channel, msg: &JupyterMessage) -> Event {
             ExecutionState::Busy => EventData::Busy { parent_id },
             _ => EventData::Other,
         },
-        (Channel::Shell, JupyterMessageContent::ExecuteReply(_)) => {
-            EventData::ExecuteReply { parent_id }
-        }
+        (Channel::Shell, JupyterMessageContent::ExecuteReply(reply)) => EventData::ExecuteReply {
+            parent_id,
+            status: reply.status.clone(),
+            ename: reply.error.as_ref().map(|e| e.ename.clone()),
+        },
         _ => EventData::Other,
     };
 

@@ -644,6 +644,88 @@ fn multi_line_function_definition_executes() {
     h.shutdown();
 }
 
+/// Raw OSC 133 bodies (`ESC ] 133 ; <body> ST`) found in a byte stream.
+fn osc133_bodies(raw: &str) -> Vec<String> {
+    raw.split("\x1b]133;")
+        .skip(1)
+        .filter_map(|rest| rest.split("\x1b\\").next().map(str::to_string))
+        .collect()
+}
+
+fn count_prefix(bodies: &[String], prefix: &str) -> usize {
+    bodies.iter().filter(|b| b.starts_with(prefix)).count()
+}
+
+/// A 3-line cell is ONE semantic command: a single `A` for its first line,
+/// `P;k=s` for the others, one `C`, and one `D;0` — plus the `A` for the
+/// prompt that follows.
+#[test]
+fn osc133_multi_line_cell_is_one_command() {
+    let Some(kernel_json) = python_kernelspec_or_skip() else {
+        return;
+    };
+    let xdg = scratch_xdg_dir();
+    let conn = temp_conn_file("osc133-multi");
+    let conn_str = conn.to_string_lossy().to_string();
+
+    let mut h = start_jet(&kernel_json, &xdg, &conn_str, &[]).expect("spawn");
+    h.settle(Duration::from_millis(300), Duration::from_secs(2));
+    let before = osc133_bodies(&h.output.lock().unwrap());
+    let a_before = count_prefix(&before, "A;");
+
+    h.send(b"print(\n").unwrap();
+    h.settle(Duration::from_millis(400), Duration::from_secs(2));
+    h.send(b"\"hi\"\n").unwrap();
+    h.settle(Duration::from_millis(400), Duration::from_secs(2));
+    h.send(b")\n").unwrap();
+    h.expect("D;0", Duration::from_secs(15));
+    h.settle(Duration::from_millis(400), Duration::from_secs(2));
+
+    let all = osc133_bodies(&h.output.lock().unwrap());
+    // New A's since the cell started: exactly one, for the prompt after D.
+    assert_eq!(count_prefix(&all, "A;") - a_before, 1, "{all:?}");
+    assert!(count_prefix(&all, "P;k=s") >= 2, "{all:?}");
+    assert_eq!(count_prefix(&all, "C"), 1, "{all:?}");
+    assert_eq!(count_prefix(&all, "D;0"), 1, "{all:?}");
+    h.shutdown();
+}
+
+/// A failing cell ends with `D;1;err=<exception name>`.
+#[test]
+fn osc133_error_cell_reports_exception_name() {
+    let Some(kernel_json) = python_kernelspec_or_skip() else {
+        return;
+    };
+    let xdg = scratch_xdg_dir();
+    let conn = temp_conn_file("osc133-err");
+    let conn_str = conn.to_string_lossy().to_string();
+
+    let mut h = start_jet(&kernel_json, &xdg, &conn_str, &[]).expect("spawn");
+    h.send(b"1/0\n").unwrap();
+    h.expect("D;1;err=ZeroDivisionError", Duration::from_secs(15));
+    h.shutdown();
+}
+
+/// ^C at the prompt cancels: `D;130;err=CANCEL` and no `C`.
+#[test]
+fn osc133_ctrl_c_at_prompt_is_cancel_without_c() {
+    let Some(kernel_json) = python_kernelspec_or_skip() else {
+        return;
+    };
+    let xdg = scratch_xdg_dir();
+    let conn = temp_conn_file("osc133-cancel");
+    let conn_str = conn.to_string_lossy().to_string();
+
+    let mut h = start_jet(&kernel_json, &xdg, &conn_str, &[]).expect("spawn");
+    h.settle(Duration::from_millis(300), Duration::from_secs(2));
+    h.send(b"x = 1").unwrap();
+    h.send(b"\x03").unwrap();
+    h.expect("D;130;err=CANCEL", Duration::from_secs(10));
+    let all = osc133_bodies(&h.output.lock().unwrap());
+    assert_eq!(count_prefix(&all, "C"), 0, "{all:?}");
+    h.shutdown();
+}
+
 /// Backspace at an empty continuation line merges the prior accumulator
 /// line back into the editor. We submit `x = (`, which ipykernel reports
 /// Incomplete (waiting for `)`). With merge-back working we can erase

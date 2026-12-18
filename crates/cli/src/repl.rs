@@ -19,6 +19,7 @@ use jet_core::client::{Client, KernelStatus};
 use jet_core::events::{InputRequest, IsCompleteReplyMsg, from_message};
 use jet_core::jupyter_protocol::{
     ExecuteRequest, InputReply, IsCompleteReplyStatus, IsCompleteRequest, JupyterMessage,
+    ReplyStatus,
 };
 use jet_core::kernel::{AttachOptions, KernelSpec};
 use jet_core::lsp::LspBackend;
@@ -29,8 +30,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use reedline::{
     ExternalPrinter, IdeMenu, KeyCode, KeyModifiers, MenuBuilder, Osc133Markers, Prompt,
-    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
-    ReedlineMenu, Signal,
+    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, PromptKind, Reedline,
+    ReedlineEvent, ReedlineMenu, SemanticPromptMarkers, Signal,
 };
 
 /// Put the terminal back into cooked mode. reedline holds the tty in
@@ -49,34 +50,140 @@ fn exit_cleanly(code: i32) -> ! {
     std::process::exit(code);
 }
 
-/// OSC 133;C — start of command output. Reedline emits A/B around the
-/// prompt; the shell layer is responsible for C (after Enter) and D
-/// (after the command finishes). No-op when stdout isn't a TTY.
-fn emit_osc133_c() {
+/// Write an OSC 133 sequence (ST-terminated) to stdout. No-op when stdout
+/// isn't a TTY.
+fn emit_osc133(body: &str) {
     use std::io::{IsTerminal, Write};
     let mut out = std::io::stdout().lock();
     if !out.is_terminal() {
         return;
     }
-    let _ = out.write_all(b"\x1b]133;C\x1b\\");
+    let _ = write!(out, "\x1b]133;{body}\x1b\\");
     let _ = out.flush();
 }
 
-/// OSC 133;D — end of command. Emitted without an exit code (the spec
-/// allows the bare form) since Jupyter's execute_reply status isn't
-/// currently plumbed through to the REPL loop.
-fn emit_osc133_d() {
-    use std::io::{IsTerminal, Write};
-    let mut out = std::io::stdout().lock();
-    if !out.is_terminal() {
-        return;
+/// OSC 133;C — end of input, start of command output. Reedline emits A/B/P
+/// around the prompt; the REPL loop is responsible for C (after Enter) and D.
+fn emit_osc133_c() {
+    emit_osc133("C");
+}
+
+/// How a command ended, for OSC 133;D.
+enum CommandEnd<'a> {
+    /// Kernel reported `status: ok`.
+    Ok,
+    /// Kernel reported `status: error` (with the exception name if known) or
+    /// `aborted`.
+    Failed(Option<&'a str>),
+    /// Input abandoned before execution (^C / ^D at the prompt).
+    Cancelled,
+    /// Empty input — nothing ran, nothing failed. Bare `D`.
+    Empty,
+}
+
+/// OSC 133;D — end of command. Success is `D;0`; failure is `D;1;err=NAME`
+/// (`err` takes precedence in modern terminals and carries the exception
+/// name); cancelled input is `D;130;err=CANCEL` and never follows a `C`.
+/// A fresh-line (`L`) comes first so output that lacks a trailing newline
+/// doesn't leave the next prompt mid-row.
+fn emit_osc133_d(end: CommandEnd<'_>) {
+    for body in osc133_d_bodies(&end) {
+        emit_osc133(&body);
     }
-    let _ = out.write_all(b"\x1b]133;D\x1b\\");
-    let _ = out.flush();
+}
+
+/// The OSC 133 bodies (without framing) that [`emit_osc133_d`] writes.
+fn osc133_d_bodies(end: &CommandEnd<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    if !matches!(end, CommandEnd::Cancelled | CommandEnd::Empty) {
+        out.push("L".to_string());
+    }
+    out.push(match end {
+        CommandEnd::Ok => "D;0".to_string(),
+        CommandEnd::Failed(name) => {
+            // Option values may not contain control chars or `;`.
+            let name: String = name
+                .unwrap_or("ERROR")
+                .chars()
+                .filter(|c| !c.is_control() && *c != ';')
+                .collect();
+            let name = if name.is_empty() {
+                "ERROR".into()
+            } else {
+                name
+            };
+            format!("D;1;err={name}")
+        }
+        CommandEnd::Cancelled => "D;130;err=CANCEL".to_string(),
+        CommandEnd::Empty => "D".to_string(),
+    });
+    out
 }
 
 use crate::completer::JetCompleter;
-use crate::render::{ExternalClientStyle, Renderer, SharedWriter, ansi, warn_if_passthrough_off};
+use crate::render::{
+    ExecuteReplyMsg, ExternalClientStyle, Renderer, SharedWriter, ansi, warn_if_passthrough_off,
+};
+
+/// OSC 133 markers that know about jet's continuation lines.
+///
+/// jet drives one `read_line` per physical line of a multi-line cell, so
+/// stock [`Osc133Markers`] would open a brand-new command (`A`) for every
+/// line. Per the semantic-prompts spec only the first line starts a command;
+/// later lines of the same input are `P;k=s` (secondary prompt, no fresh-line,
+/// no new command), and the whole input is closed by a single `C`.
+/// `continuation` is set by the REPL loop before each `read_line`.
+struct JetMarkers {
+    continuation: Arc<AtomicBool>,
+}
+
+impl JetMarkers {
+    fn is_cont(&self) -> bool {
+        self.continuation.load(Ordering::SeqCst)
+    }
+
+    /// Reedline's own first-line marker with `cl=line` appended: fresh-line +
+    /// new command. `cl=line` asks the terminal to turn clicks in the input
+    /// area into arrow keys (valid because each `read_line` edits exactly one
+    /// line). Everything else (kind, `redraw=0`, …) stays reedline's call.
+    fn with_click_to_move(seq: Cow<'_, str>) -> Cow<'static, str> {
+        const ST: &str = "\x1b\\";
+        let body = seq.strip_suffix(ST).unwrap_or(&seq);
+        Cow::Owned(format!("{body};cl=line{ST}"))
+    }
+
+    /// `P;k=s`: a later line of the same input. No fresh-line, no new command.
+    fn later_line(&self) -> Cow<'static, str> {
+        Cow::Borrowed("\x1b]133;P;k=s\x1b\\")
+    }
+}
+
+impl SemanticPromptMarkers for JetMarkers {
+    fn prompt_start(&self, kind: PromptKind) -> Cow<'_, str> {
+        match (kind, self.is_cont()) {
+            (PromptKind::Right, _) => Osc133Markers.prompt_start(kind),
+            (_, true) => self.later_line(),
+            (_, false) => Self::with_click_to_move(Osc133Markers.prompt_start(kind)),
+        }
+    }
+    fn reflowed_prompt_start(&self, kind: PromptKind) -> Cow<'_, str> {
+        match (kind, self.is_cont()) {
+            (PromptKind::Right, _) => Osc133Markers.reflowed_prompt_start(kind),
+            (_, true) => self.later_line(),
+            (_, false) => Self::with_click_to_move(Osc133Markers.reflowed_prompt_start(kind)),
+        }
+    }
+    fn prompt_repaint(&self) -> Cow<'_, str> {
+        if self.is_cont() {
+            self.later_line()
+        } else {
+            Osc133Markers.prompt_repaint()
+        }
+    }
+    fn command_input_start(&self) -> Cow<'_, str> {
+        Osc133Markers.command_input_start()
+    }
+}
 
 /// Reedline prompt with a swappable left-indicator string — we set it
 /// to `> ` for the first line of a cell, then to the kernel-suggested
@@ -197,6 +304,7 @@ fn build_editor(
     completer: JetCompleter,
     printer: ExternalPrinter<String>,
     break_signal: Arc<AtomicBool>,
+    continuation: Arc<AtomicBool>,
 ) -> Reedline {
     // Drop reedline's default `| ` left-marker; the menu sits below the
     // prompt and the bar adds visual noise to every keystroke.
@@ -278,7 +386,7 @@ fn build_editor(
         // WezTerm, Kitty) can then jump between prompts and select
         // command output. C and D are emitted by the REPL loop around
         // execute_request/execute_reply.
-        .with_semantic_markers(Some(Osc133Markers::boxed()))
+        .with_semantic_markers(Some(Box::new(JetMarkers { continuation })))
         // Honor bracketed-paste: a multi-line block wrapped in
         // \x1b[200~ ... \x1b[201~ goes into the buffer as one unit
         // and waits for a separate Enter to submit. Matches what real
@@ -415,7 +523,8 @@ pub async fn drive_repl(
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputRequest>();
     let (is_complete_tx, mut is_complete_rx) =
         tokio::sync::mpsc::unbounded_channel::<IsCompleteReplyMsg>();
-    let (execute_reply_tx, mut execute_reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (execute_reply_tx, mut execute_reply_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ExecuteReplyMsg>();
     let writer: SharedWriter = Arc::new(Mutex::new(std::io::stdout()));
     // Reedline needs an ExternalPrinter to build its editor even though
     // we don't route any output through it — foreign writes go directly
@@ -523,11 +632,13 @@ pub async fn drive_repl(
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
     use std::io::IsTerminal;
+    let continuation = Arc::new(AtomicBool::new(false));
     let mut rl = Some(if std::io::stdin().is_terminal() {
         LineSource::Tty(build_editor(
             JetCompleter::new(lsp_backend.clone(), tokio::runtime::Handle::current()),
             external_printer,
             busy_state.break_signal.clone(),
+            continuation.clone(),
         ))
     } else {
         LineSource::Pipe(std::io::BufReader::new(std::io::stdin()))
@@ -578,6 +689,9 @@ pub async fn drive_repl(
                 ed.run_edit_commands(&[reedline::EditCommand::InsertString(s.clone())]);
             }
             next_initial = None;
+            // Lines after the first of a cell are continuation prompts for
+            // OSC 133 purposes (see `JetMarkers`).
+            continuation.store(!buffer.is_empty(), Ordering::SeqCst);
             let read_line_active = busy_state.read_line_active.clone();
             read_line_active.store(true, Ordering::SeqCst);
             let read = tokio::task::spawn_blocking(move || {
@@ -612,10 +726,12 @@ pub async fn drive_repl(
                                 return Ok(session);
                             }
                             // ^D inside an in-progress block: discard.
+                            emit_osc133_d(CommandEnd::Cancelled);
                             break 'accumulate None;
                         }
                         LineRead::Interrupted => {
                             // ^C abandons the in-progress block.
+                            emit_osc133_d(CommandEnd::Cancelled);
                             break 'accumulate None;
                         }
                         LineRead::HostCommand(cmd) if cmd == HOSTCMD_BACKSPACE => {
@@ -683,6 +799,7 @@ pub async fn drive_repl(
                 }
             };
             if buffer.is_empty() && line.trim().is_empty() {
+                emit_osc133_d(CommandEnd::Empty);
                 continue;
             }
             if !buffer.is_empty() {
@@ -864,29 +981,18 @@ pub async fn drive_repl(
         // If the kernel dies while we're waiting for the reply, `watch_status`
         // trips to Exited — exit cleanly without drawing another prompt.
         let watch = session.watch_status();
+        let reply: Option<ExecuteReplyMsg>;
         tokio::select! {
-            r = execute_reply_rx.recv() => match r {
-                Some(parent) if parent == msg_id => {}
-                // Non-matching parents (foreign execute_replies leaking through)
-                // are ignored via a re-drain loop below.
-                Some(_) => {
-                    loop {
-                        tokio::select! {
-                            r = execute_reply_rx.recv() => match r {
-                                Some(p) if p == msg_id => break,
-                                Some(_) => continue,
-                                None => break,
-                            },
-                            _ = await_kernel_exited(watch.clone()) => {
-                                mark_session_closed(&session_id);
-                                shutdown.notify_waiters();
-                                exit_cleanly(0);
-                            }
-                        }
+            r = async {
+                // Foreign execute_replies can leak through; keep draining
+                // until ours (or channel close) shows up.
+                while let Some(m) = execute_reply_rx.recv().await {
+                    if m.parent_id == msg_id {
+                        return Some(m);
                     }
                 }
-                None => {}
-            },
+                None
+            } => reply = r,
             _ = await_kernel_exited(watch.clone()) => {
                 mark_session_closed(&session_id);
                 shutdown.notify_waiters();
@@ -909,9 +1015,113 @@ pub async fn drive_repl(
             exit_cleanly(0);
         }
 
-        // OSC 133 D: end of command. The Jupyter execute_reply carries a
-        // status but we don't currently plumb it through, so emit the
-        // bare D form (spec-compliant — exit code is optional).
-        emit_osc133_d();
+        // OSC 133 D: end of command, with the status from execute_reply.
+        emit_osc133_d(match &reply {
+            Some(r) if r.status == ReplyStatus::Ok => CommandEnd::Ok,
+            Some(r) => CommandEnd::Failed(r.ename.as_deref().or(Some(match r.status {
+                ReplyStatus::Aborted => "ABORTED",
+                _ => "ERROR",
+            }))),
+            None => CommandEnd::Ok,
+        });
+    }
+}
+
+#[cfg(test)]
+mod osc133_tests {
+    use super::*;
+
+    fn markers(cont: bool) -> JetMarkers {
+        JetMarkers {
+            continuation: Arc::new(AtomicBool::new(cont)),
+        }
+    }
+
+    #[test]
+    fn first_line_starts_a_command() {
+        let m = markers(false);
+        assert_eq!(
+            m.prompt_start(PromptKind::Primary),
+            "\x1b]133;A;k=i;cl=line\x1b\\"
+        );
+        assert_eq!(
+            m.reflowed_prompt_start(PromptKind::Primary),
+            "\x1b]133;A;k=i;redraw=0;cl=line\x1b\\"
+        );
+        assert_eq!(m.prompt_repaint(), "\x1b]133;P;k=i\x1b\\");
+    }
+
+    #[test]
+    fn continuation_lines_never_start_a_command() {
+        let m = markers(true);
+        let p = "\x1b]133;P;k=s\x1b\\";
+        assert_eq!(m.prompt_start(PromptKind::Primary), p);
+        assert_eq!(m.prompt_start(PromptKind::Secondary), p);
+        assert_eq!(m.reflowed_prompt_start(PromptKind::Primary), p);
+        assert_eq!(m.prompt_repaint(), p);
+        for s in [m.prompt_start(PromptKind::Primary), m.prompt_repaint()] {
+            assert!(!s.contains("133;A") && !s.contains("133;N"));
+        }
+    }
+
+    #[test]
+    fn flag_flips_between_reads() {
+        let m = markers(false);
+        assert!(m.prompt_start(PromptKind::Primary).contains(";A;"));
+        m.continuation.store(true, Ordering::SeqCst);
+        assert!(m.prompt_start(PromptKind::Primary).contains(";P;"));
+        m.continuation.store(false, Ordering::SeqCst);
+        assert!(m.prompt_start(PromptKind::Primary).contains(";A;"));
+    }
+
+    #[test]
+    fn right_prompt_and_input_start_unchanged() {
+        for c in [false, true] {
+            let m = markers(c);
+            assert_eq!(m.prompt_start(PromptKind::Right), "\x1b]133;P;k=r\x1b\\");
+            assert_eq!(m.command_input_start(), "\x1b]133;B\x1b\\");
+        }
+    }
+
+    #[test]
+    fn d_on_success_and_fresh_line() {
+        assert_eq!(osc133_d_bodies(&CommandEnd::Ok), ["L", "D;0"]);
+    }
+
+    #[test]
+    fn d_on_error_carries_exception_name() {
+        assert_eq!(
+            osc133_d_bodies(&CommandEnd::Failed(Some("ValueError"))),
+            ["L", "D;1;err=ValueError"]
+        );
+        assert_eq!(
+            osc133_d_bodies(&CommandEnd::Failed(None)),
+            ["L", "D;1;err=ERROR"]
+        );
+    }
+
+    #[test]
+    fn d_error_name_is_sanitised() {
+        assert_eq!(
+            osc133_d_bodies(&CommandEnd::Failed(Some("a;b\x1bc\n")))
+                .last()
+                .unwrap(),
+            "D;1;err=abc"
+        );
+        assert_eq!(
+            osc133_d_bodies(&CommandEnd::Failed(Some(";\x07")))
+                .last()
+                .unwrap(),
+            "D;1;err=ERROR"
+        );
+    }
+
+    #[test]
+    fn d_cancel_and_empty_have_no_fresh_line() {
+        assert_eq!(
+            osc133_d_bodies(&CommandEnd::Cancelled),
+            ["D;130;err=CANCEL"]
+        );
+        assert_eq!(osc133_d_bodies(&CommandEnd::Empty), ["D"]);
     }
 }
