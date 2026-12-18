@@ -116,8 +116,12 @@ impl SessionStyle for WrappedStyle {
         let gutter = self.gutter();
         let mut bytes = String::new();
         for (i, line) in code.split('\n').enumerate() {
-            let indicator = if i == 0 { "> " } else { "+ " };
-            bytes.push_str(&format!("{gutter}{indicator}{line}{LF}"));
+            let indicator = if i == 0 { ">" } else { "+" };
+            let (color, reset) = match &self.name {
+                Some(n) => (ansi::session_color(n), ansi::RESET),
+                None => ("", ""),
+            };
+            bytes.push_str(&format!("{gutter}{color}{indicator}{reset} {line}{LF}"));
         }
         bytes
     }
@@ -166,7 +170,7 @@ impl SessionStyle for PromptStyle {
         let mut bytes = String::new();
         for (i, line) in code.split('\n').enumerate() {
             let indicator = if i == 0 { ">" } else { "+" };
-            bytes.push_str(&format!("{color}{name}{reset}{indicator} {line}{LF}"));
+            bytes.push_str(&format!("{color}{name}{indicator}{reset} {line}{LF}"));
         }
         bytes
     }
@@ -199,7 +203,7 @@ mod tests {
 
         assert_eq!(
             s.execute_input("a\nb"),
-            format!("{color}│{reset} > a\n{color}│{reset} + b\n")
+            format!("{color}│{reset} {color}>{reset} a\n{color}│{reset} {color}+{reset} b\n")
         );
 
         assert_eq!(
@@ -246,11 +250,11 @@ mod tests {
 
         assert_eq!(
             s.execute_input("print(\"y\")"),
-            format!("{color}beta{reset}> print(\"y\")\n")
+            format!("{color}beta>{reset} print(\"y\")\n")
         );
         assert_eq!(
             s.execute_input("a\nb"),
-            format!("{color}beta{reset}> a\n{color}beta{reset}+ b\n")
+            format!("{color}beta>{reset} a\n{color}beta+{reset} b\n")
         );
         assert_eq!(s.stream_chunk("y\n", true), "y\n");
     }
