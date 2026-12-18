@@ -379,15 +379,45 @@ fn resolve_kernel_target(
 /// no arg would otherwise hang forever waiting on EOF.
 fn code_or_stdin(code: Option<String>) -> Result<String> {
     use std::io::{IsTerminal, Read};
-    if let Some(c) = code {
-        return Ok(c);
+    let raw = match code {
+        Some(c) => c,
+        None => {
+            if std::io::stdin().is_terminal() {
+                anyhow::bail!("no code given; pass it as an argument or pipe via stdin");
+            }
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+    };
+    Ok(normalize_code(&raw))
+}
+
+/// Strip leading blank lines (keeping the first real line's indentation)
+/// and trailing whitespace, so a piped trailing newline doesn't render as
+/// an extra empty continuation line.
+fn normalize_code(code: &str) -> String {
+    let mut rest = code;
+    while let Some(i) = rest.find('\n') {
+        if rest[..i].trim().is_empty() {
+            rest = &rest[i + 1..];
+        } else {
+            break;
+        }
     }
-    if std::io::stdin().is_terminal() {
-        anyhow::bail!("no code given; pass it as an argument or pipe via stdin");
+    rest.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod normalize_code_tests {
+    use super::normalize_code;
+
+    #[test]
+    fn strips_leading_blank_lines_and_trailing_newline() {
+        assert_eq!(normalize_code("\n\n  \nprint(1)\n"), "print(1)");
+        assert_eq!(normalize_code("\n    x = 1\n"), "    x = 1");
+        assert_eq!(normalize_code("a\n\nb\n\n"), "a\n\nb");
     }
-    let mut buf = String::new();
-    std::io::stdin().read_to_string(&mut buf)?;
-    Ok(buf)
 }
 
 /// Open a client for one of the code-running subcommands. Returns the
