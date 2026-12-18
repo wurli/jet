@@ -784,7 +784,7 @@ mod tests {
         assert!(!s.contains("│"), "unexpected gutter: {s:?}");
         // Colored `beta` glued to `> ` before the code.
         assert!(
-            s.contains(&format!("{color}beta{reset}> print(\"y\")\r\n")),
+            s.contains(&format!("{color}beta>{reset} print(\"y\")\r\n")),
             "got: {s:?}"
         );
         // Stream output prints raw (no prefix).

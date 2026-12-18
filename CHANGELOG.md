@@ -1,5 +1,13 @@
 # Changelog
 
+## Development
+
+CLI:
+* Feat: use coloured prompt markers for code run by external clients (e.g. Claude)
+* Feat: improve use of semantic prompt markers (OSC133). In particular, Jet no
+  longer emits several markers when the executed code spans several lines.
+ 
+
 ## 0.1.2
 
 CLI:

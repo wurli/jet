@@ -3,6 +3,6 @@ source: crates/cli/tests/snapshots.rs
 expression: normalize(&pre_type_bytes)
 ---
 ]2;Jet: Ark R Kernel\]1;Jet: Ark R Kernel\[?25l                                                                                                                        [0m[?25l[K[2G[J[1G]133;A;k=i;redraw=0;cl=line\[92m> [0m]133;B\[3G[?25h]2;Jet: Ark R Kernel ●\]1;Jet: Ark R Kernel ●\]2;Jet: Ark R Kernel\]1;Jet: Ark R Kernel\[?25l[0m[?25l[1;1H[J]133;A;k=i;redraw=0;cl=line\[92m> [0m]133;B\[1;3H[?25h]2;Jet: Ark R Kernel ●\]1;Jet: Ark R Kernel ●\]2;Jet: Ark R Kernel\]1;Jet: Ark R Kernel\]2;Jet: Ark R Kernel ●\]1;Jet: Ark R Kernel ●\[2K[34m┌─jet[0m
-[34m│[0m > cat("HELLO_FROM_FOREIGN\n")
+[34m│[0m [34m>[0m cat("HELLO_FROM_FOREIGN\n")
 [34m│[0m HELLO_FROM_FOREIGN
 ]2;Jet: Ark R Kernel\]1;Jet: Ark R Kernel\[?25l[0m[?25l[4;1H[J]133;A;k=i;redraw=0;cl=line\[92m> [0m]133;B\[4;3H[?25h
