@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use jet_core::events::{Event, EventData, InputRequest, IsCompleteReplyMsg};
+use jet_core::jupyter_protocol::ReplyStatus;
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 
@@ -64,6 +65,14 @@ pub struct BusyState {
     pub read_line_active: Arc<AtomicBool>,
 }
 
+/// A shell `execute_reply`, forwarded to the REPL loop.
+#[derive(Debug, Clone)]
+pub struct ExecuteReplyMsg {
+    pub parent_id: String,
+    pub status: ReplyStatus,
+    pub ename: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Renderer {
     pub render_graphics: bool,
@@ -73,7 +82,7 @@ pub struct Renderer {
     /// Forwards each shell `execute_reply`'s parent_id to the REPL. Per the Jupyter
     /// spec, "execute done" means both this reply *and* the iopub `status: idle`
     /// with the same parent — they arrive on different sockets and may reorder.
-    pub execute_reply_tx: Option<mpsc::UnboundedSender<String>>,
+    pub execute_reply_tx: Option<mpsc::UnboundedSender<ExecuteReplyMsg>>,
     pub busy_state: BusyState,
     writer: SharedWriter,
     // The session name passed via --session-name, or None when not set.
@@ -175,7 +184,7 @@ impl Renderer {
         self
     }
 
-    pub fn with_execute_reply_tx(mut self, tx: mpsc::UnboundedSender<String>) -> Self {
+    pub fn with_execute_reply_tx(mut self, tx: mpsc::UnboundedSender<ExecuteReplyMsg>) -> Self {
         self.execute_reply_tx = Some(tx);
         self
     }
@@ -351,9 +360,17 @@ impl Renderer {
                     });
                 }
             }
-            EventData::ExecuteReply { parent_id } => {
+            EventData::ExecuteReply {
+                parent_id,
+                status,
+                ename,
+            } => {
                 if let Some(tx) = &self.execute_reply_tx {
-                    let _ = tx.send(parent_id.unwrap_or_default());
+                    let _ = tx.send(ExecuteReplyMsg {
+                        parent_id: parent_id.unwrap_or_default(),
+                        status,
+                        ename,
+                    });
                 }
             }
             EventData::KernelExited | EventData::Other => {}
