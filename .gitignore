@@ -1,4 +1,5 @@
 .claude/
+kernels/
 /target
 /deps
 /.jet-dev
